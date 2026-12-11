@@ -1,0 +1,1151 @@
+local Players = game:GetService("Players")
+local MarketplaceService = game:GetService("MarketplaceService")
+local AvatarEditorService = game:GetService("AvatarEditorService")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Opcional: si conoces el AnimationId exacto de un emote del catálogo, pon [CatalogAssetId] = AnimationId
+local EmoteAnimationOverrides: { [number]: number } = {
+	-- Ejemplo: [3333499508] = 3333499508,
+}
+
+-- Emotes base de respaldo por si el catálogo no devuelve resultados en el entorno actual
+local FallbackEmotes = {
+	{ Name = "Saludos", AssetId = 3360686498, AnimationId = 3360686498, Price = 0 },
+	{ Name = "Estadio", AssetId = 3360689775, AnimationId = 3360689775, Price = 0 },
+	{ Name = "Aplaudir", AssetId = 3337994105, AnimationId = 3337994105, Price = 0 },
+}
+
+local DEFAULT_SIZE = UDim2.fromOffset(410, 390)
+local MIN_WIDTH = 310
+local MAX_WIDTH = 680
+local MIN_HEIGHT = 220
+local MAX_HEIGHT = 750
+local COLLAPSED_HEIGHT = 38
+local MAX_PINNED_EMOTES = 20
+local PIN_SAVE_FILE = "FlowEmotes_PinnedEmotes.json"
+local FAV_SAVE_FILE = "FlowEmotes_FavoriteEmotes.json"
+
+type MenuMode = "All" | "Favorites" | "Pinned"
+
+type EmoteCardEntry = {
+	frame: Frame,
+	name: string,
+	assetId: number,
+	originalOrder: number,
+	pinned: boolean,
+	favorite: boolean,
+	setPinnedState: (boolean) -> (),
+	setFavoriteState: (boolean) -> (),
+}
+
+local currentTrack: AnimationTrack? = nil
+local emoteCards: { EmoteCardEntry } = {}
+local pinnedOrderList: { EmoteCardEntry } = {}
+local savedPinnedSet: { [number]: boolean } = {}
+local savedFavoriteSet: { [number]: boolean } = {}
+local nextCardOrder = 1
+local isCollapsed = false
+local isAnimatingSize = false
+local isResizing = false
+local currentMenuMode: MenuMode = "All"
+local expandedHeight = DEFAULT_SIZE.Y.Offset
+
+-- true = Stop visible (si caminas con joystick, el emote se detiene)
+-- false = Play visible (el emote se mantiene aunque camines con joystick)
+local stopOnMoveEnabled = true
+
+-- Helper para aplicar borde arcoíris lujoso animado a cualquier UIStroke
+local function attachLuxuryRainbowStroke(stroke: UIStroke, speed: number?)
+	stroke.Color = Color3.fromRGB(255, 255, 255)
+	local gradient = Instance.new("UIGradient")
+	gradient.Name = "LuxuryRainbowGradient"
+	gradient.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 55, 110)),  -- Rosa rubí
+		ColorSequenceKeypoint.new(0.18, Color3.fromRGB(255, 155, 45)),  -- Ámbar / oro
+		ColorSequenceKeypoint.new(0.36, Color3.fromRGB(255, 235, 85)),  -- Champagne dorado
+		ColorSequenceKeypoint.new(0.54, Color3.fromRGB(55, 245, 175)),  -- Esmeralda brillante
+		ColorSequenceKeypoint.new(0.72, Color3.fromRGB(65, 185, 255)),  -- Zafiro eléctrico
+		ColorSequenceKeypoint.new(0.88, Color3.fromRGB(175, 85, 255)),  -- Amatista real
+		ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 55, 110)),  -- Cierre suave
+	})
+	gradient.Rotation = 0
+	gradient.Parent = stroke
+
+	local angularSpeed = speed or 42
+	RunService.RenderStepped:Connect(function(dt: number)
+		if gradient.Parent then
+			gradient.Rotation = (gradient.Rotation + angularSpeed * dt) % 360
+		end
+	end)
+end
+
+local function parseIdArray(rawText: string?, maxCount: number?): { [number]: boolean }
+	local resultSet: { [number]: boolean } = {}
+	if typeof(rawText) ~= "string" or rawText == "" then
+		return resultSet
+	end
+
+	local okDecode, decoded = pcall(function()
+		return HttpService:JSONDecode(rawText)
+	end)
+	if not okDecode or typeof(decoded) ~= "table" then
+		return resultSet
+	end
+
+	local count = 0
+	for _, rawId in ipairs(decoded) do
+		local numericId = tonumber(rawId)
+		if numericId and numericId > 0 and not resultSet[numericId] then
+			resultSet[numericId] = true
+			count += 1
+			if maxCount and count >= maxCount then
+				break
+			end
+		end
+	end
+
+	return resultSet
+end
+
+local function loadIdSet(fileName: string, attrName: string, maxCount: number?): { [number]: boolean }
+	local hasFileApi = (typeof(isfile) == "function") and (typeof(readfile) == "function")
+	if hasFileApi then
+		local okExists, exists = pcall(isfile, fileName)
+		if okExists and exists then
+			local okRead, rawContent = pcall(readfile, fileName)
+			if okRead and typeof(rawContent) == "string" then
+				return parseIdArray(rawContent, maxCount)
+			end
+		end
+	end
+
+	local attrJson = player:GetAttribute(attrName)
+	if typeof(attrJson) == "string" then
+		return parseIdArray(attrJson, maxCount)
+	end
+
+	return {}
+end
+
+local function writeJsonStorage(fileName: string, attrName: string, idArray: { number })
+	local okEncode, encoded = pcall(function()
+		return HttpService:JSONEncode(idArray)
+	end)
+	if not okEncode or typeof(encoded) ~= "string" then
+		return
+	end
+
+	pcall(function()
+		player:SetAttribute(attrName, encoded)
+	end)
+
+	if typeof(writefile) == "function" then
+		pcall(writefile, fileName, encoded)
+	end
+end
+
+-- Guarda estrictamente los emotes anclados activos ahora mismo
+local function persistPinnedIds()
+	local idsToSave: { number } = {}
+	local seen: { [number]: boolean } = {}
+
+	for _, entry in ipairs(pinnedOrderList) do
+		if entry.pinned and not seen[entry.assetId] then
+			seen[entry.assetId] = true
+			table.insert(idsToSave, entry.assetId)
+			if #idsToSave >= MAX_PINNED_EMOTES then
+				break
+			end
+		end
+	end
+
+	savedPinnedSet = seen
+	writeJsonStorage(PIN_SAVE_FILE, "FlowEmotes_SavedPins", idsToSave)
+end
+
+-- Guarda estrictamente los emotes favoritos activos ahora mismo
+local function persistFavoriteIds()
+	local idsToSave: { number } = {}
+	local seen: { [number]: boolean } = {}
+
+	for _, entry in ipairs(emoteCards) do
+		if entry.favorite and not seen[entry.assetId] then
+			seen[entry.assetId] = true
+			table.insert(idsToSave, entry.assetId)
+		end
+	end
+
+	savedFavoriteSet = seen
+	writeJsonStorage(FAV_SAVE_FILE, "FlowEmotes_SavedFavorites", idsToSave)
+end
+
+savedPinnedSet = loadIdSet(PIN_SAVE_FILE, "FlowEmotes_SavedPins", MAX_PINNED_EMOTES)
+savedFavoriteSet = loadIdSet(FAV_SAVE_FILE, "FlowEmotes_SavedFavorites", nil)
+
+-- Limpiar interfaz previa si se vuelve a ejecutar
+local existing = playerGui:FindFirstChild("FlowEmotes")
+if existing then
+	existing:Destroy()
+end
+
+-- Crear ScreenGui principal
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "FlowEmotes"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+-- Botón flotante "F" negro translúcido con borde arcoíris lujoso
+local openButton = Instance.new("TextButton")
+openButton.Name = "FloatingFButton"
+openButton.Size = UDim2.fromOffset(46, 46)
+openButton.Position = UDim2.new(0, 18, 0.5, -23)
+openButton.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+openButton.BackgroundTransparency = 0.28
+openButton.Text = "F"
+openButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+openButton.TextSize = 20
+openButton.Font = Enum.Font.GothamBold
+openButton.Active = true
+openButton.Draggable = true
+openButton.Visible = false
+openButton.Parent = screenGui
+
+local openCorner = Instance.new("UICorner")
+openCorner.CornerRadius = UDim.new(0, 10)
+openCorner.Parent = openButton
+
+local openStroke = Instance.new("UIStroke")
+openStroke.Thickness = 2
+openStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+openStroke.Parent = openButton
+attachLuxuryRainbowStroke(openStroke, 55)
+
+-- Ventana principal negra translúcida con borde arcoíris lujoso
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.Size = DEFAULT_SIZE
+mainFrame.Position = UDim2.new(0.5, -205, 0.5, -195)
+mainFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+mainFrame.BackgroundTransparency = 0.28
+mainFrame.BorderSizePixel = 0
+mainFrame.ClipsDescendants = true
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 12)
+mainCorner.Parent = mainFrame
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Thickness = 2.2
+mainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+mainStroke.Parent = mainFrame
+attachLuxuryRainbowStroke(mainStroke, 42)
+
+-- Barra superior negra translúcida
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 38)
+topBar.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+topBar.BackgroundTransparency = 0.25
+topBar.BorderSizePixel = 0
+topBar.Parent = mainFrame
+
+local topCorner = Instance.new("UICorner")
+topCorner.CornerRadius = UDim.new(0, 12)
+topCorner.Parent = topBar
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -296, 0, 18)
+titleLabel.Position = UDim2.fromOffset(10, 3)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "Flow Emotes"
+titleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleLabel.TextSize = 13
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+titleLabel.Parent = topBar
+
+local versionLabel = Instance.new("TextLabel")
+versionLabel.Name = "VersionLabel"
+versionLabel.Size = UDim2.new(1, -296, 0, 14)
+versionLabel.Position = UDim2.fromOffset(10, 20)
+versionLabel.BackgroundTransparency = 1
+versionLabel.Text = "v1.0"
+versionLabel.TextColor3 = Color3.fromRGB(175, 175, 185)
+versionLabel.TextSize = 10
+versionLabel.Font = Enum.Font.GothamSemibold
+versionLabel.TextXAlignment = Enum.TextXAlignment.Left
+versionLabel.TextTruncate = Enum.TextTruncate.AtEnd
+versionLabel.Parent = topBar
+
+local closeButton = Instance.new("TextButton")
+closeButton.Name = "CloseButton"
+closeButton.Size = UDim2.fromOffset(26, 26)
+closeButton.Position = UDim2.new(1, -34, 0.5, -13)
+closeButton.BackgroundColor3 = Color3.fromRGB(185, 24, 36)
+closeButton.BackgroundTransparency = 0.15
+closeButton.Text = "X"
+closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeButton.TextSize = 14
+closeButton.Font = Enum.Font.GothamBold
+closeButton.Parent = topBar
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 6)
+closeCorner.Parent = closeButton
+
+local toggleSizeButton = Instance.new("TextButton")
+toggleSizeButton.Name = "ToggleSizeButton"
+toggleSizeButton.Size = UDim2.fromOffset(26, 26)
+toggleSizeButton.Position = UDim2.new(1, -64, 0.5, -13)
+toggleSizeButton.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+toggleSizeButton.BackgroundTransparency = 0.25
+toggleSizeButton.Text = "-"
+toggleSizeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleSizeButton.TextSize = 16
+toggleSizeButton.Font = Enum.Font.GothamBold
+toggleSizeButton.Parent = topBar
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 6)
+toggleCorner.Parent = toggleSizeButton
+
+local moveEmoteButton = Instance.new("TextButton")
+moveEmoteButton.Name = "StopPlayMoveButton"
+moveEmoteButton.Size = UDim2.fromOffset(48, 26)
+moveEmoteButton.Position = UDim2.new(1, -116, 0.5, -13)
+moveEmoteButton.BackgroundColor3 = Color3.fromRGB(150, 32, 42)
+moveEmoteButton.BackgroundTransparency = 0.2
+moveEmoteButton.Text = "Stop"
+moveEmoteButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+moveEmoteButton.TextSize = 11
+moveEmoteButton.Font = Enum.Font.GothamBold
+moveEmoteButton.Parent = topBar
+
+local moveEmoteCorner = Instance.new("UICorner")
+moveEmoteCorner.CornerRadius = UDim.new(0, 6)
+moveEmoteCorner.Parent = moveEmoteButton
+
+-- Botón "Anclados 📌" negro translúcido
+local pinnedMenuButton = Instance.new("TextButton")
+pinnedMenuButton.Name = "PinnedMenuButton"
+pinnedMenuButton.Size = UDim2.fromOffset(78, 26)
+pinnedMenuButton.Position = UDim2.new(1, -198, 0.5, -13)
+pinnedMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+pinnedMenuButton.BackgroundTransparency = 0.25
+pinnedMenuButton.Text = "Anclados 📌"
+pinnedMenuButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+pinnedMenuButton.TextSize = 10
+pinnedMenuButton.Font = Enum.Font.GothamBold
+pinnedMenuButton.TextTruncate = Enum.TextTruncate.AtEnd
+pinnedMenuButton.Parent = topBar
+
+local pinnedMenuCorner = Instance.new("UICorner")
+pinnedMenuCorner.CornerRadius = UDim.new(0, 6)
+pinnedMenuCorner.Parent = pinnedMenuButton
+
+local pinnedMenuStroke = Instance.new("UIStroke")
+pinnedMenuStroke.Color = Color3.fromRGB(0, 0, 0)
+pinnedMenuStroke.Thickness = 1.2
+pinnedMenuStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+pinnedMenuStroke.Parent = pinnedMenuButton
+
+-- Botón "⭐️ Favoritos" negro translúcido
+local favoritesMenuButton = Instance.new("TextButton")
+favoritesMenuButton.Name = "FavoritesMenuButton"
+favoritesMenuButton.Size = UDim2.fromOffset(82, 26)
+favoritesMenuButton.Position = UDim2.new(1, -284, 0.5, -13)
+favoritesMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+favoritesMenuButton.BackgroundTransparency = 0.25
+favoritesMenuButton.Text = "⭐️ Favoritos"
+favoritesMenuButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+favoritesMenuButton.TextSize = 10
+favoritesMenuButton.Font = Enum.Font.GothamBold
+favoritesMenuButton.TextTruncate = Enum.TextTruncate.AtEnd
+favoritesMenuButton.Parent = topBar
+
+local favMenuCorner = Instance.new("UICorner")
+favMenuCorner.CornerRadius = UDim.new(0, 6)
+favMenuCorner.Parent = favoritesMenuButton
+
+local favMenuStroke = Instance.new("UIStroke")
+favMenuStroke.Color = Color3.fromRGB(0, 0, 0)
+favMenuStroke.Thickness = 1.2
+favMenuStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+favMenuStroke.Parent = favoritesMenuButton
+
+local function refreshMoveEmoteButtonVisual()
+	if stopOnMoveEnabled then
+		moveEmoteButton.Text = "Stop"
+		moveEmoteButton.BackgroundColor3 = Color3.fromRGB(150, 32, 42)
+		moveEmoteButton.BackgroundTransparency = 0.2
+	else
+		moveEmoteButton.Text = "Play"
+		moveEmoteButton.BackgroundColor3 = Color3.fromRGB(28, 125, 62)
+		moveEmoteButton.BackgroundTransparency = 0.2
+	end
+end
+
+moveEmoteButton.MouseButton1Click:Connect(function()
+	stopOnMoveEnabled = not stopOnMoveEnabled
+	refreshMoveEmoteButtonVisual()
+end)
+
+-- TextBox "Search" negro translúcido para buscar emotes por nombre
+local searchBox = Instance.new("TextBox")
+searchBox.Name = "Search"
+searchBox.Size = UDim2.new(1, -20, 0, 32)
+searchBox.Position = UDim2.fromOffset(10, 46)
+searchBox.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+searchBox.BackgroundTransparency = 0.32
+searchBox.PlaceholderText = "Search"
+searchBox.PlaceholderColor3 = Color3.fromRGB(150, 150, 160)
+searchBox.Text = ""
+searchBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+searchBox.TextSize = 13
+searchBox.Font = Enum.Font.Gotham
+searchBox.ClearTextOnFocus = false
+searchBox.Parent = mainFrame
+
+local searchCorner = Instance.new("UICorner")
+searchCorner.CornerRadius = UDim.new(0, 8)
+searchCorner.Parent = searchBox
+
+local searchStroke = Instance.new("UIStroke")
+searchStroke.Color = Color3.fromRGB(70, 70, 82)
+searchStroke.Thickness = 1
+searchStroke.Parent = searchBox
+
+-- Contenedor desplazable de emotes negro translúcido
+local scrollFrame = Instance.new("ScrollingFrame")
+scrollFrame.Name = "EmotesList"
+scrollFrame.Size = UDim2.new(1, -20, 1, -110)
+scrollFrame.Position = UDim2.fromOffset(10, 84)
+scrollFrame.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+scrollFrame.BackgroundTransparency = 0.42
+scrollFrame.ScrollBarThickness = 5
+scrollFrame.ScrollBarImageColor3 = Color3.fromRGB(130, 130, 145)
+scrollFrame.CanvasSize = UDim2.fromOffset(0, 0)
+scrollFrame.Parent = mainFrame
+
+local scrollCorner = Instance.new("UICorner")
+scrollCorner.CornerRadius = UDim.new(0, 8)
+scrollCorner.Parent = scrollFrame
+
+local gridLayout = Instance.new("UIGridLayout")
+gridLayout.CellSize = UDim2.fromOffset(186, 188)
+gridLayout.CellPadding = UDim2.fromOffset(8, 10)
+gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+gridLayout.Parent = scrollFrame
+
+gridLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+	scrollFrame.CanvasSize = UDim2.fromOffset(0, gridLayout.AbsoluteContentSize.Y + 18)
+end)
+
+local function refreshVisibleEmotes()
+	local query = string.lower(searchBox.Text)
+	for _, entry in ipairs(emoteCards) do
+		local matchesSearch = (query == "") or (string.find(entry.name, query, 1, true) ~= nil)
+		local matchesMenu = false
+		if currentMenuMode == "Favorites" then
+			matchesMenu = entry.favorite
+		elseif currentMenuMode == "Pinned" then
+			matchesMenu = entry.pinned
+		else
+			matchesMenu = not entry.favorite
+		end
+		entry.frame.Visible = matchesSearch and matchesMenu
+	end
+end
+
+local function refreshMenuModeVisual()
+	favoritesMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+	favoritesMenuButton.BackgroundTransparency = 0.25
+	favoritesMenuButton.Text = "⭐️ Favoritos"
+	pinnedMenuButton.BackgroundColor3 = Color3.fromRGB(14, 14, 17)
+	pinnedMenuButton.BackgroundTransparency = 0.25
+	pinnedMenuButton.Text = "Anclados 📌"
+
+	if currentMenuMode == "Favorites" then
+		titleLabel.Text = "⭐️ Favoritos"
+		titleLabel.Size = UDim2.new(1, -296, 1, 0)
+		titleLabel.Position = UDim2.fromOffset(10, 0)
+		versionLabel.Visible = false
+		favoritesMenuButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+		favoritesMenuButton.BackgroundTransparency = 0.15
+		favoritesMenuButton.Text = "🏠 Todos"
+	elseif currentMenuMode == "Pinned" then
+		titleLabel.Text = "Anclados 📌"
+		titleLabel.Size = UDim2.new(1, -296, 1, 0)
+		titleLabel.Position = UDim2.fromOffset(10, 0)
+		versionLabel.Visible = false
+		pinnedMenuButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+		pinnedMenuButton.BackgroundTransparency = 0.15
+		pinnedMenuButton.Text = "🏠 Todos"
+	else
+		titleLabel.Text = "Flow Emotes"
+		titleLabel.Size = UDim2.new(1, -296, 0, 18)
+		titleLabel.Position = UDim2.fromOffset(10, 3)
+		versionLabel.Visible = true
+	end
+
+	scrollFrame.CanvasPosition = Vector2.zero
+	refreshVisibleEmotes()
+end
+
+favoritesMenuButton.MouseButton1Click:Connect(function()
+	if currentMenuMode == "Favorites" then
+		currentMenuMode = "All"
+	else
+		currentMenuMode = "Favorites"
+	end
+	refreshMenuModeVisual()
+end)
+
+pinnedMenuButton.MouseButton1Click:Connect(function()
+	if currentMenuMode == "Pinned" then
+		currentMenuMode = "All"
+	else
+		currentMenuMode = "Pinned"
+	end
+	refreshMenuModeVisual()
+end)
+
+-- Cuadrito en la esquina inferior derecha negro translúcido para redimensionar
+local resizeHandle = Instance.new("TextButton")
+resizeHandle.Name = "ResizeHandle"
+resizeHandle.Size = UDim2.fromOffset(20, 20)
+resizeHandle.Position = UDim2.new(1, -22, 1, -22)
+resizeHandle.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+resizeHandle.BackgroundTransparency = 0.25
+resizeHandle.Text = "◢"
+resizeHandle.TextColor3 = Color3.fromRGB(235, 235, 245)
+resizeHandle.TextSize = 12
+resizeHandle.Font = Enum.Font.GothamBold
+resizeHandle.ZIndex = 10
+resizeHandle.Parent = mainFrame
+
+local resizeCorner = Instance.new("UICorner")
+resizeCorner.CornerRadius = UDim.new(0, 5)
+resizeCorner.Parent = resizeHandle
+
+local resizeStroke = Instance.new("UIStroke")
+resizeStroke.Color = Color3.fromRGB(130, 130, 150)
+resizeStroke.Thickness = 1
+resizeStroke.Parent = resizeHandle
+
+local resizeStartInputPos: Vector2? = nil
+local resizeStartSize: Vector2? = nil
+
+resizeHandle.InputBegan:Connect(function(input: InputObject)
+	if isCollapsed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		isResizing = true
+		mainFrame.Draggable = false
+		resizeStartInputPos = Vector2.new(input.Position.X, input.Position.Y)
+		resizeStartSize = Vector2.new(mainFrame.AbsoluteSize.X, mainFrame.AbsoluteSize.Y)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input: InputObject)
+	if not isResizing or not resizeStartInputPos or not resizeStartSize then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		local delta = Vector2.new(input.Position.X, input.Position.Y) - resizeStartInputPos
+		local newWidth = math.clamp(resizeStartSize.X + delta.X, MIN_WIDTH, MAX_WIDTH)
+		local newHeight = math.clamp(resizeStartSize.Y + delta.Y, MIN_HEIGHT, MAX_HEIGHT)
+		mainFrame.Size = UDim2.fromOffset(newWidth, newHeight)
+		expandedHeight = newHeight
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if isResizing then
+			isResizing = false
+			resizeStartInputPos = nil
+			resizeStartSize = nil
+			mainFrame.Draggable = true
+		end
+	end
+end)
+
+-- Animación fluida para contraer ("-") y expandir ("+") el menú
+local tweenInfo = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+toggleSizeButton.MouseButton1Click:Connect(function()
+	if isAnimatingSize or isResizing then
+		return
+	end
+	isAnimatingSize = true
+
+	local targetCollapsed = not isCollapsed
+	local currentWidth = mainFrame.AbsoluteSize.X
+	if not targetCollapsed then
+		expandedHeight = math.clamp(expandedHeight, MIN_HEIGHT, MAX_HEIGHT)
+	end
+
+	local targetSize = targetCollapsed
+		and UDim2.fromOffset(currentWidth, COLLAPSED_HEIGHT)
+		or UDim2.fromOffset(currentWidth, expandedHeight)
+
+	if not targetCollapsed then
+		searchBox.Visible = true
+		scrollFrame.Visible = true
+		resizeHandle.Visible = true
+	end
+
+	local sizeTween = TweenService:Create(mainFrame, tweenInfo, { Size = targetSize })
+	sizeTween:Play()
+
+	sizeTween.Completed:Connect(function()
+		isCollapsed = targetCollapsed
+		isAnimatingSize = false
+
+		if isCollapsed then
+			searchBox.Visible = false
+			scrollFrame.Visible = false
+			resizeHandle.Visible = false
+			toggleSizeButton.Text = "+"
+		else
+			toggleSizeButton.Text = "-"
+		end
+	end)
+end)
+
+-- Cerrar menú al pulsar "X" y mostrar botón flotante "F"
+closeButton.MouseButton1Click:Connect(function()
+	mainFrame.Visible = false
+	openButton.Visible = true
+end)
+
+-- Reabrir menú al pulsar "F"
+openButton.MouseButton1Click:Connect(function()
+	mainFrame.Visible = true
+	openButton.Visible = false
+end)
+
+local function stopCurrentEmote()
+	if currentTrack then
+		pcall(function()
+			currentTrack:Stop(0.1)
+			currentTrack:Destroy()
+		end)
+		currentTrack = nil
+	end
+end
+
+-- Detiene el emote si está en modo "Stop" y el jugador mueve el joystick / camina
+RunService.RenderStepped:Connect(function()
+	if not stopOnMoveEnabled or not currentTrack then
+		return
+	end
+
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+
+	if humanoid.MoveDirection.Magnitude > 0.05 then
+		stopCurrentEmote()
+	end
+end)
+
+-- Recalcula LayoutOrder: anclados arriba (negativos) y no anclados en su orden original
+local function refreshLayoutOrders()
+	local totalPinned = #pinnedOrderList
+	for index, entry in ipairs(pinnedOrderList) do
+		entry.frame.LayoutOrder = -(totalPinned - index + 1)
+	end
+
+	for _, entry in ipairs(emoteCards) do
+		if not entry.pinned then
+			entry.frame.LayoutOrder = entry.originalOrder
+		end
+	end
+end
+
+local function unpinEntry(targetEntry: EmoteCardEntry)
+	if not targetEntry.pinned then
+		return
+	end
+
+	for i = #pinnedOrderList, 1, -1 do
+		if pinnedOrderList[i] == targetEntry then
+			table.remove(pinnedOrderList, i)
+		end
+	end
+
+	targetEntry.pinned = false
+	targetEntry.setPinnedState(false)
+	persistPinnedIds()
+	refreshLayoutOrders()
+	refreshVisibleEmotes()
+end
+
+local function togglePinEntry(targetEntry: EmoteCardEntry)
+	if targetEntry.pinned then
+		unpinEntry(targetEntry)
+		return
+	end
+
+	if #pinnedOrderList >= MAX_PINNED_EMOTES then
+		local randomIndex = math.random(1, #pinnedOrderList)
+		local removedRandomEntry = table.remove(pinnedOrderList, randomIndex)
+		if removedRandomEntry then
+			removedRandomEntry.pinned = false
+			removedRandomEntry.setPinnedState(false)
+		end
+	end
+
+	targetEntry.pinned = true
+	targetEntry.setPinnedState(true)
+	table.insert(pinnedOrderList, targetEntry)
+	persistPinnedIds()
+	refreshLayoutOrders()
+	refreshVisibleEmotes()
+end
+
+local function toggleFavoriteEntry(targetEntry: EmoteCardEntry)
+	targetEntry.favorite = not targetEntry.favorite
+	targetEntry.setFavoriteState(targetEntry.favorite)
+	persistFavoriteIds()
+	refreshVisibleEmotes()
+end
+
+-- Reproducir emote con resolución automática de AnimationId y prioridad Action4
+local function tryPlayCatalogEmote(emoteData: { Name: string, AssetId: number, AnimationId: number? })
+	local character = player.Character or player.CharacterAdded:Wait()
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		warn("[Flow Emotes] No se encontró Humanoid en el personaje.")
+		return
+	end
+
+	local nativeOk, nativePlayed = pcall(function()
+		return humanoid:PlayEmote(emoteData.Name)
+	end)
+	if nativeOk and nativePlayed then
+		return
+	end
+
+	local resolvedAnimId = EmoteAnimationOverrides[emoteData.AssetId] or emoteData.AnimationId
+
+	if not resolvedAnimId or resolvedAnimId == emoteData.AssetId then
+		local okObjects, objects = pcall(function()
+			return game:GetObjects("rbxassetid://" .. tostring(emoteData.AssetId))
+		end)
+		if okObjects and objects then
+			for _, obj in ipairs(objects) do
+				if obj:IsA("Animation") then
+					local numericId = tonumber(string.match(obj.AnimationId, "%d+"))
+					if numericId then
+						resolvedAnimId = numericId
+						emoteData.AnimationId = numericId
+						break
+					end
+				elseif obj:IsA("Folder") or obj:IsA("Model") then
+					local animChild = obj:FindFirstChildWhichIsA("Animation", true)
+					if animChild then
+						local numericId = tonumber(string.match(animChild.AnimationId, "%d+"))
+						if numericId then
+							resolvedAnimId = numericId
+							emoteData.AnimationId = numericId
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if not resolvedAnimId then
+		warn("[Flow Emotes] No se pudo resolver AnimationId para:", emoteData.Name, emoteData.AssetId)
+		return
+	end
+
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if not animator then
+		animator = Instance.new("Animator")
+		animator.Parent = humanoid
+	end
+
+	stopCurrentEmote()
+
+	for _, playingTrack in ipairs(animator:GetPlayingAnimationTracks()) do
+		if playingTrack.Priority == Enum.AnimationPriority.Core or playingTrack.Priority == Enum.AnimationPriority.Idle then
+			pcall(function()
+				playingTrack:AdjustWeight(0.01, 0.1)
+			end)
+		end
+	end
+
+	local animation = Instance.new("Animation")
+	animation.AnimationId = "rbxassetid://" .. tostring(resolvedAnimId)
+
+	local loadOk, track = pcall(function()
+		return animator:LoadAnimation(animation)
+	end)
+
+	if loadOk and track then
+		track.Priority = Enum.AnimationPriority.Action4
+		track:Play(0.1, 1, 1)
+		currentTrack = track
+	else
+		warn("[Flow Emotes] Error al cargar animación:", resolvedAnimId)
+	end
+end
+
+-- Verificar si el jugador ya posee el asset del emote
+local function playerOwnsEmote(assetId: number): boolean
+	local ok, owns = pcall(function()
+		return MarketplaceService:PlayerOwnsAssetAsync(player, assetId)
+	end)
+	return ok and owns == true
+end
+
+-- Obtener precio en Robux desde MarketplaceService
+local function getEmotePrice(assetId: number, fallbackPrice: number?): number
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfoAsync(assetId, Enum.InfoType.Asset)
+	end)
+	if ok and info and typeof(info.PriceInRobux) == "number" then
+		return info.PriceInRobux
+	end
+	return fallbackPrice or 0
+end
+
+-- Crear tarjeta visual de cada emote en negro translúcido
+local function createEmoteCard(emoteData: { Name: string, AssetId: number, AnimationId: number?, Price: number? })
+	local cardOrder = nextCardOrder
+	nextCardOrder += 1
+
+	local card = Instance.new("Frame")
+	card.Name = emoteData.Name
+	card.LayoutOrder = cardOrder
+	card.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	card.BackgroundTransparency = 0.34
+	card.BorderSizePixel = 0
+	card.Parent = scrollFrame
+
+	local cardCorner = Instance.new("UICorner")
+	cardCorner.CornerRadius = UDim.new(0, 10)
+	cardCorner.Parent = card
+
+	local cardStroke = Instance.new("UIStroke")
+	cardStroke.Color = Color3.fromRGB(68, 68, 82)
+	cardStroke.Thickness = 1
+	cardStroke.Parent = card
+
+	-- Miniatura del emote
+	local thumb = Instance.new("ImageLabel")
+	thumb.Size = UDim2.new(1, -12, 0, 86)
+	thumb.Position = UDim2.fromOffset(6, 6)
+	thumb.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	thumb.BackgroundTransparency = 0.35
+	thumb.Image = "rbxthumb://type=Asset&id=" .. tostring(emoteData.AssetId) .. "&w=150&h=150"
+	thumb.ScaleType = Enum.ScaleType.Fit
+	thumb.Parent = card
+
+	local thumbCorner = Instance.new("UICorner")
+	thumbCorner.CornerRadius = UDim.new(0, 8)
+	thumbCorner.Parent = thumb
+
+	-- Cuadrito pequeño arriba a la izquierda con "R$" y precio
+	local priceBadge = Instance.new("Frame")
+	priceBadge.Name = "PriceBadge"
+	priceBadge.Size = UDim2.fromOffset(58, 20)
+	priceBadge.Position = UDim2.fromOffset(5, 5)
+	priceBadge.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+	priceBadge.BackgroundTransparency = 0.3
+	priceBadge.Parent = thumb
+
+	local badgeCorner = Instance.new("UICorner")
+	badgeCorner.CornerRadius = UDim.new(0, 5)
+	badgeCorner.Parent = priceBadge
+
+	local badgeStroke = Instance.new("UIStroke")
+	badgeStroke.Color = Color3.fromRGB(95, 95, 110)
+	badgeStroke.Thickness = 1
+	badgeStroke.Parent = priceBadge
+
+	local priceText = Instance.new("TextLabel")
+	priceText.Size = UDim2.fromScale(1, 1)
+	priceText.BackgroundTransparency = 1
+	priceText.Text = "R$" .. tostring(emoteData.Price or 0)
+	priceText.TextColor3 = Color3.fromRGB(255, 255, 255)
+	priceText.TextSize = 11
+	priceText.Font = Enum.Font.GothamBold
+	priceText.Parent = priceBadge
+
+	-- Etiqueta rectangular roja arriba del emote cuando está anclado: "Anclado 📌"
+	local pinnedBadge = Instance.new("Frame")
+	pinnedBadge.Name = "PinnedBadge"
+	pinnedBadge.Size = UDim2.fromOffset(64, 20)
+	pinnedBadge.Position = UDim2.new(1, -69, 0, 5)
+	pinnedBadge.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+	pinnedBadge.BackgroundTransparency = 0.15
+	pinnedBadge.BorderSizePixel = 0
+	pinnedBadge.Visible = false
+	pinnedBadge.ZIndex = 3
+	pinnedBadge.Parent = thumb
+
+	local pinnedBadgeCorner = Instance.new("UICorner")
+	pinnedBadgeCorner.CornerRadius = UDim.new(0, 5)
+	pinnedBadgeCorner.Parent = pinnedBadge
+
+	local pinnedBadgeStroke = Instance.new("UIStroke")
+	pinnedBadgeStroke.Color = Color3.fromRGB(0, 0, 0)
+	pinnedBadgeStroke.Thickness = 1
+	pinnedBadgeStroke.Parent = pinnedBadge
+
+	local pinnedBadgeText = Instance.new("TextLabel")
+	pinnedBadgeText.Size = UDim2.fromScale(1, 1)
+	pinnedBadgeText.BackgroundTransparency = 1
+	pinnedBadgeText.Text = "Anclado 📌"
+	pinnedBadgeText.TextColor3 = Color3.fromRGB(255, 255, 255)
+	pinnedBadgeText.TextSize = 10
+	pinnedBadgeText.Font = Enum.Font.GothamBold
+	pinnedBadgeText.TextTruncate = Enum.TextTruncate.AtEnd
+	pinnedBadgeText.ZIndex = 4
+	pinnedBadgeText.Parent = pinnedBadge
+
+	local pinnedTextStroke = Instance.new("UIStroke")
+	pinnedTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	pinnedTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	pinnedTextStroke.Thickness = 1.5
+	pinnedTextStroke.Parent = pinnedBadgeText
+
+	-- Nombre del emote
+	local nameLabel = Instance.new("TextLabel")
+	nameLabel.Size = UDim2.new(1, -12, 0, 20)
+	nameLabel.Position = UDim2.fromOffset(6, 95)
+	nameLabel.BackgroundTransparency = 1
+	nameLabel.Text = emoteData.Name
+	nameLabel.TextColor3 = Color3.fromRGB(240, 240, 248)
+	nameLabel.TextSize = 12
+	nameLabel.Font = Enum.Font.GothamSemibold
+	nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	nameLabel.Parent = card
+
+	-- Etiqueta "Ya obtenido" en letras verdes y bordes negros si ya lo tienes
+	local ownedLabel = Instance.new("TextLabel")
+	ownedLabel.Name = "OwnedLabel"
+	ownedLabel.Size = UDim2.new(1, -12, 0, 16)
+	ownedLabel.Position = UDim2.fromOffset(6, 117)
+	ownedLabel.BackgroundTransparency = 1
+	ownedLabel.Text = ""
+	ownedLabel.TextColor3 = Color3.fromRGB(45, 225, 95)
+	ownedLabel.TextSize = 11
+	ownedLabel.Font = Enum.Font.GothamBold
+	ownedLabel.Visible = false
+	ownedLabel.Parent = card
+
+	local ownedStroke = Instance.new("UIStroke")
+	ownedStroke.Color = Color3.fromRGB(0, 0, 0)
+	ownedStroke.Thickness = 1.5
+	ownedStroke.Parent = ownedLabel
+
+	-- Fila inferior de botones: [Usar] [Anclar 📌 / Dejar de anclar 📌] [⭐️]
+	local useButton = Instance.new("TextButton")
+	useButton.Name = "UseButton"
+	useButton.Size = UDim2.new(0.26, -4, 0, 30)
+	useButton.Position = UDim2.fromOffset(6, 150)
+	useButton.BackgroundColor3 = Color3.fromRGB(68, 82, 215)
+	useButton.BackgroundTransparency = 0.2
+	useButton.Text = "Usar"
+	useButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	useButton.TextSize = 11
+	useButton.Font = Enum.Font.GothamBold
+	useButton.Parent = card
+
+	local useCorner = Instance.new("UICorner")
+	useCorner.CornerRadius = UDim.new(0, 7)
+	useCorner.Parent = useButton
+
+	local pinButton = Instance.new("TextButton")
+	pinButton.Name = "PinButton"
+	pinButton.Size = UDim2.new(0.54, -4, 0, 30)
+	pinButton.Position = UDim2.new(0.26, 0, 0, 150)
+	pinButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+	pinButton.BackgroundTransparency = 0.2
+	pinButton.Text = "Anclar 📌"
+	pinButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	pinButton.TextSize = 9
+	pinButton.Font = Enum.Font.GothamBold
+	pinButton.TextTruncate = Enum.TextTruncate.AtEnd
+	pinButton.Parent = card
+
+	local pinCorner = Instance.new("UICorner")
+	pinCorner.CornerRadius = UDim.new(0, 7)
+	pinCorner.Parent = pinButton
+
+	local pinTextStroke = Instance.new("UIStroke")
+	pinTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	pinTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	pinTextStroke.Thickness = 1.5
+	pinTextStroke.Parent = pinButton
+
+	local favButton = Instance.new("TextButton")
+	favButton.Name = "FavoriteButton"
+	favButton.Size = UDim2.new(0.20, -4, 0, 30)
+	favButton.Position = UDim2.new(0.80, 0, 0, 150)
+	favButton.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+	favButton.BackgroundTransparency = 0.25
+	favButton.Text = "⭐️"
+	favButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	favButton.TextSize = 12
+	favButton.Font = Enum.Font.GothamBold
+	favButton.Parent = card
+
+	local favCorner = Instance.new("UICorner")
+	favCorner.CornerRadius = UDim.new(0, 7)
+	favCorner.Parent = favButton
+
+	local favTextStroke = Instance.new("UIStroke")
+	favTextStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+	favTextStroke.Color = Color3.fromRGB(0, 0, 0)
+	favTextStroke.Thickness = 1.2
+	favTextStroke.Parent = favButton
+
+	local function applyPinVisual(isPinned: boolean)
+		pinnedBadge.Visible = isPinned
+		if isPinned then
+			pinButton.BackgroundColor3 = Color3.fromRGB(28, 28, 32)
+			pinButton.BackgroundTransparency = 0.22
+			pinButton.Text = "Dejar de anclar 📌"
+			cardStroke.Color = Color3.fromRGB(215, 38, 48)
+		else
+			pinButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+			pinButton.BackgroundTransparency = 0.2
+			pinButton.Text = "Anclar 📌"
+			cardStroke.Color = Color3.fromRGB(68, 68, 82)
+		end
+	end
+
+	local function applyFavoriteVisual(isFavorite: boolean)
+		if isFavorite then
+			favButton.BackgroundColor3 = Color3.fromRGB(195, 28, 40)
+			favButton.BackgroundTransparency = 0.18
+		else
+			favButton.BackgroundColor3 = Color3.fromRGB(12, 12, 14)
+			favButton.BackgroundTransparency = 0.25
+		end
+	end
+
+	local entry: EmoteCardEntry = {
+		frame = card,
+		name = string.lower(emoteData.Name),
+		assetId = emoteData.AssetId,
+		originalOrder = cardOrder,
+		pinned = false,
+		favorite = false,
+		setPinnedState = applyPinVisual,
+		setFavoriteState = applyFavoriteVisual,
+	}
+
+	useButton.MouseButton1Click:Connect(function()
+		task.spawn(function()
+			tryPlayCatalogEmote(emoteData)
+		end)
+	end)
+
+	pinButton.MouseButton1Click:Connect(function()
+		togglePinEntry(entry)
+	end)
+
+	favButton.MouseButton1Click:Connect(function()
+		toggleFavoriteEntry(entry)
+	end)
+
+	table.insert(emoteCards, entry)
+
+	-- Solo se ancla si fue explícitamente guardado por el usuario
+	if savedPinnedSet[emoteData.AssetId] == true and #pinnedOrderList < MAX_PINNED_EMOTES then
+		entry.pinned = true
+		entry.setPinnedState(true)
+		table.insert(pinnedOrderList, entry)
+		refreshLayoutOrders()
+	end
+
+	-- Solo se marca favorito si fue explícitamente guardado por el usuario
+	if savedFavoriteSet[emoteData.AssetId] == true then
+		entry.favorite = true
+		entry.setFavoriteState(true)
+	end
+
+	refreshVisibleEmotes()
+
+	-- Consultar propiedad y precio de forma asíncrona para no congelar la interfaz
+	task.spawn(function()
+		local price = getEmotePrice(emoteData.AssetId, emoteData.Price)
+		if priceText and priceText.Parent then
+			priceText.Text = "R$" .. tostring(price)
+		end
+
+		if playerOwnsEmote(emoteData.AssetId) and ownedLabel and ownedLabel.Parent then
+			ownedLabel.Text = "Ya obtenido"
+			ownedLabel.Visible = true
+		end
+	end)
+end
+
+-- Filtrar emotes escribiendo en el TextBox "Search"
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	refreshVisibleEmotes()
+end)
+
+-- Cargar emotes desde el catálogo de Roblox
+task.spawn(function()
+	local params = CatalogSearchParams.new()
+	params.AssetTypes = { Enum.AvatarAssetType.EmoteAnimation }
+	params.SalesTypeFilter = Enum.SalesTypeFilter.All
+
+	local loadedCount = 0
+	local ok, pages = pcall(function()
+		return AvatarEditorService:SearchCatalogAsync(params)
+	end)
+
+	if ok and pages then
+		while true do
+			local currentPage = pages:GetCurrentPage()
+			for _, item in ipairs(currentPage) do
+				local assetId = tonumber(item.Id)
+				if assetId then
+					createEmoteCard({
+						Name = item.Name or ("Emote " .. tostring(assetId)),
+						AssetId = assetId,
+						AnimationId = EmoteAnimationOverrides[assetId] or assetId,
+						Price = item.Price or 0,
+					})
+					loadedCount += 1
+				end
+			end
+
+			if pages.IsFinished then
+				break
+			end
+			pages:AdvanceToNextPageAsync()
+		end
+	end
+
+	if loadedCount == 0 then
+		for _, fallback in ipairs(FallbackEmotes) do
+			createEmoteCard(fallback)
+		end
+	end
+end)
